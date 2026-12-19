@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skyline Ring Run</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1626; overflow: hidden; }
+  #wrap { height: 100%; display: grid; place-items: center; }
+  canvas { width: min(100vw, 177.78vh); height: min(56.25vw, 100vh); display: block;
+           box-shadow: 0 0 60px rgba(0,0,0,.55); background: #87b7dd; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+// Skyline Ring Run: a short chase-view flight over a harbour
+// city at golden hour, instruments lit the whole way. Thread
+// eight glowing rings in order,
+// then bring the little prop plane home onto the runway.
+// Arrow keys / WASD bank and pitch, Shift and Ctrl work the
+// throttle, and the mouse can steer instead. Instruments are
+// live: altitude, airspeed and heading never leave the HUD.
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 720, HORIZON = 330;
+const keys = {};
+let mouse = null, state = "title", last = 0, tGlobal = 0;
+
+// Flight state, in metres / metres-per-second / radians.
+const plane = { x: 0, y: 260, z: 0, heading: 0, pitch: 0, bank: 0, speed: 62 };
+let throttle = 0.62, fuel = 100, score = 0, ringIdx = 0, elapsed = 0, message = "", msgT = 0;
+
+// Eight rings strung over coast, towers and hills; the last
+// one lines the pilot up with the runway threshold.
+const RINGS = [
+  { x: 0,    y: 280, z: 900,  r: 70 },
+  { x: -260, y: 340, z: 1900, r: 66 },
+  { x: 240,  y: 240, z: 2900, r: 62 },
+  { x: 520,  y: 420, z: 4000, r: 60 },
+  { x: 120,  y: 520, z: 5100, r: 58 },
+  { x: -420, y: 380, z: 6200, r: 56 },
+  { x: -180, y: 220, z: 7300, r: 54 },
+  { x: 0,    y: 150, z: 8300, r: 60 }
+];
+const RUNWAY = { x: 0, z: 9200, len: 1400, wid: 90 };
+
+// Deterministic scenery: a seeded scatter of towers, hills
+// and clouds so every run flies the same recognisable coast.
+function rng(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+const rand = rng(20261220);
+const towers = [], hills = [], clouds = [], boats = [];
+for (let i = 0; i < 220; i++)
+  towers.push({ x: -1500 + rand() * 3000, z: 300 + rand() * 9800,
+                w: 46 + rand() * 70, h: 60 + rand() * 300, tone: rand() });
+for (let i = 0; i < 46; i++)
+  hills.push({ x: (rand() < 0.5 ? -1 : 1) * (900 + rand() * 1600),
+               z: rand() * 10500, r: 420 + rand() * 620, h: 160 + rand() * 320 });
+for (let i = 0; i < 60; i++)
+  clouds.push({ x: -2200 + rand() * 4400, y: 520 + rand() * 420, z: rand() * 11000, s: 60 + rand() * 130 });
+for (let i = 0; i < 26; i++)
+  boats.push({ x: -2400 + rand() * 1300, z: 400 + rand() * 9800, a: rand() * 6.28 });
+
+addEventListener("keydown", e => {
+  keys[e.key.toLowerCase()] = true;
+  if (["arrowup","arrowdown","arrowleft","arrowright"," "].includes(e.key.toLowerCase())) e.preventDefault();
+  if (e.key === "Enter" && state !== "fly") reset();
+});
+addEventListener("keyup", e => keys[e.key.toLowerCase()] = false);
+cv.addEventListener("mousemove", e => {
+  const r = cv.getBoundingClientRect();
+  mouse = { x: (e.clientX - r.left) / r.width * 2 - 1, y: (e.clientY - r.top) / r.height * 2 - 1 };
+});
+cv.addEventListener("click", () => { if (state !== "fly") reset(); });
+
+let audio = null;
+function beep(freq, dur, gain) {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = freq; o.type = "sine";
+    g.gain.setValueAtTime(gain, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + dur);
+  } catch (err) { /* sound is garnish, never a blocker */ }
+}
+
+function reset() {
+  plane.x = 0; plane.y = 260; plane.z = 0;
+  plane.heading = 0; plane.pitch = 0; plane.bank = 0; plane.speed = 62;
+  throttle = 0.62; fuel = 100; score = 0; ringIdx = 0; elapsed = 0;
+  message = "Thread the gold ring!"; msgT = 3; state = "fly";
+  beep(660, 0.15, 0.05);
+}
+
+function say(text) { message = text; msgT = 3; }
+
+function step(dt) {
+  if (state !== "fly") return;
+  elapsed += dt; msgT = Math.max(0, msgT - dt);
+  const left = keys.arrowleft || keys.a, right = keys.arrowright || keys.d;
+  const up = keys.arrowup || keys.w, down = keys.arrowdown || keys.s;
+  let bankWant = (right ? 0.85 : 0) - (left ? 0.85 : 0);
+  let pitchWant = (down ? 0.32 : 0) - (up ? 0.32 : 0);
+  if (mouse && !left && !right && !up && !down) {
+    bankWant = Math.max(-0.9, Math.min(0.9, mouse.x * 1.1));
+    pitchWant = Math.max(-0.34, Math.min(0.34, mouse.y * 0.42));
+  }
+  plane.bank += (bankWant - plane.bank) * Math.min(1, dt * 3.2);
+  plane.pitch += (pitchWant - plane.pitch) * Math.min(1, dt * 2.6);
+  if (keys.shift) throttle = Math.min(1, throttle + dt * 0.55);
+  if (keys.control) throttle = Math.max(0.08, throttle - dt * 0.55);
+  const targetSpeed = 34 + throttle * 78 - plane.pitch * 46;
+  plane.speed += (targetSpeed - plane.speed) * Math.min(1, dt * 0.9);
+  plane.heading += Math.sin(plane.bank) * dt * 0.62;
+  const vx = Math.sin(plane.heading) * Math.cos(plane.pitch);
+  const vz = Math.cos(plane.heading) * Math.cos(plane.pitch);
+  plane.x += vx * plane.speed * dt;
+  plane.z += vz * plane.speed * dt;
+  plane.y += Math.sin(plane.pitch) * plane.speed * dt;
+  plane.y = Math.min(980, plane.y);
+  fuel = Math.max(0, fuel - dt * (0.55 + throttle * 0.85));
+
+  // Ring capture: crossing the ring plane near its centre.
+  const ring = RINGS[ringIdx];
+  if (ring && Math.abs(plane.z - ring.z) < plane.speed * dt + 6) {
+    const d = Math.hypot(plane.x - ring.x, plane.y - ring.y);
+    if (d < ring.r) {
+      score += 250 + Math.round(plane.speed);
+      ringIdx++; beep(880 + ringIdx * 60, 0.22, 0.07);
+      say(ringIdx >= RINGS.length ? "All rings! Land on the runway ahead." :
+          "Ring " + ringIdx + " of " + RINGS.length + " — nice line!");
+    } else if (plane.z > ring.z + 40 && d >= ring.r) {
+      say("Missed the ring — circle back for it."); beep(220, 0.2, 0.05);
+    }
+  }
+
+  // Ground contact decides the ending.
+  if (plane.y <= 4) {
+    const onStrip = Math.abs(plane.x - RUNWAY.x) < RUNWAY.wid / 2 &&
+                    plane.z > RUNWAY.z && plane.z < RUNWAY.z + RUNWAY.len;
+    const gentle = plane.speed < 78 && Math.abs(plane.bank) < 0.35 && plane.pitch > -0.16;
+    if (onStrip && gentle && ringIdx >= RINGS.length) {
+      score += 1000 + Math.round(fuel) * 5 + Math.max(0, 900 - Math.round(elapsed) * 4);
+      state = "won"; beep(1046, 0.4, 0.08);
+    } else if (onStrip && gentle) {
+      state = "landed"; score += 300; beep(784, 0.35, 0.07);
+    } else {
+      state = "crashed"; beep(110, 0.6, 0.09);
+    }
+    plane.y = 4;
+  }
+  if (fuel <= 0 && state === "fly") { state = "crashed"; say("Out of fuel."); }
+  if (Math.abs(plane.x) > 3400 || plane.z < -600 || plane.z > 12500) {
+    plane.heading += dt * 1.4; say("Turn back — the course is behind you.");
+  }
+}
+
+// Project a world point into chase-view screen space. The
+// camera rides behind and above the plane, rolled by bank.
+function project(x, y, z) {
+  const dx = x - plane.x, dy = y - plane.y, dz = z - plane.z;
+  const c = Math.cos(-plane.heading), s = Math.sin(-plane.heading);
+  const rx = dx * c - dz * s, rz = dx * s + dz * c;
+  if (rz < 12) return null;
+  const f = 760 / rz;
+  let sx = W / 2 + rx * f;
+  let sy = HORIZON - (dy + 46) * f + plane.pitch * 300;
+  const bc = Math.cos(-plane.bank * 0.55), bs = Math.sin(-plane.bank * 0.55);
+  const ox = sx - W / 2, oy = sy - HORIZON;
+  return { x: W / 2 + ox * bc - oy * bs, y: HORIZON + ox * bs + oy * bc, f, rz };
+}
+
+function poly(points, fill) {
+  ctx.beginPath();
+  points.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+}
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#2e6db4"); g.addColorStop(0.42, "#8fc3e8");
+  g.addColorStop(0.58, "#f7c873"); g.addColorStop(0.62, "#e8a56b");
+  g.addColorStop(1, "#274b63");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // Low sun with a soft halo, fixed over the harbour.
+  const sun = project(plane.x - 2600, 620, plane.z + 9000) || { x: 240, y: 150 };
+  const halo = ctx.createRadialGradient(sun.x, sun.y, 8, sun.x, sun.y, 190);
+  halo.addColorStop(0, "rgba(255,236,170,.95)"); halo.addColorStop(1, "rgba(255,236,170,0)");
+  ctx.fillStyle = halo; ctx.fillRect(sun.x - 200, sun.y - 200, 400, 400);
+  ctx.fillStyle = "#fff3c4"; ctx.beginPath(); ctx.arc(sun.x, sun.y, 34, 0, 7); ctx.fill();
+}
+
+function drawGround() {
+  // Sea on the left, city plain on the right, split by a coast.
+  const far = 11000;
+  const seaL = project(plane.x - 5200, 0, plane.z + far), seaR = project(-1250, 0, plane.z + far);
+  const nearL = project(plane.x - 5200, 0, plane.z - 200), nearR = project(-1250, 0, plane.z - 200);
+  if (seaL && seaR && nearL && nearR) poly([seaL, seaR, nearR, nearL], "#1d5f86");
+  const landL = project(-1250, 0, plane.z + far), landR = project(plane.x + 5200, 0, plane.z + far);
+  const landNL = project(-1250, 0, plane.z - 200), landNR = project(plane.x + 5200, 0, plane.z - 200);
+  if (landL && landR && landNL && landNR) poly([landL, landR, landNR, landNL], "#4d7c4f");
+  // Street grid rushing underneath sells the speed.
+  ctx.strokeStyle = "rgba(255,255,255,.16)"; ctx.lineWidth = 2;
+  for (let i = -6; i <= 6; i++) {
+    const a = project(i * 420, 0, plane.z - 100), b = project(i * 420, 0, plane.z + 7000);
+    if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
+  }
+  for (let k = 0; k < 14; k++) {
+    const z = Math.floor(plane.z / 420) * 420 + k * 420;
+    const a = project(plane.x - 2600, 0, z), b = project(plane.x + 2600, 0, z);
+    if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
+  }
+  // Boats with wakes on the harbour water.
+  for (const b of boats) {
+    const p = project(b.x, 0, b.z); if (!p || p.rz > 7000) continue;
+    const s = Math.max(2, 26 * p.f);
+    ctx.fillStyle = "#f4f1e6"; ctx.fillRect(p.x - s, p.y - s * 0.22, s * 2, s * 0.44);
+    ctx.fillStyle = "#c0392b"; ctx.fillRect(p.x - s * 0.2, p.y - s * 0.62, s * 0.4, s * 0.42);
+    ctx.strokeStyle = "rgba(255,255,255,.5)";
+    ctx.beginPath(); ctx.moveTo(p.x - s * 2.4, p.y + s * 0.5); ctx.lineTo(p.x, p.y); ctx.stroke();
+  }
+}
+
+function drawScenery() {
+  const items = [];
+  for (const h of hills) items.push({ z: h.z, kind: "hill", o: h });
+  for (const t of towers) items.push({ z: t.z, kind: "tower", o: t });
+  items.sort((a, b) => b.z - a.z);
+  for (const it of items) {
+    const o = it.o;
+    if (o.z < plane.z - 120 || o.z > plane.z + 9500) continue;
+    if (it.kind === "hill") {
+      const base = project(o.x, 0, o.z), top = project(o.x, o.h, o.z);
+      const left = project(o.x - o.r, 0, o.z), right = project(o.x + o.r, 0, o.z);
+      if (base && top && left && right) poly([left, top, right], "#3c6b4a");
+    } else {
+      const bl = project(o.x - o.w / 2, 0, o.z), br = project(o.x + o.w / 2, 0, o.z);
+      const tl = project(o.x - o.w / 2, o.h, o.z), tr = project(o.x + o.w / 2, o.h, o.z);
+      if (!bl || !br || !tl || !tr) continue;
+      const shade = 88 + Math.round(o.tone * 70);
+      poly([bl, br, tr, tl], "rgb(" + shade + "," + (shade + 14) + "," + (shade + 34) + ")");
+      // Lit windows: the city is waking up under the flight path.
+      ctx.fillStyle = "rgba(255,214,120,.9)";
+      const cols = 3, rows = Math.max(2, Math.floor(o.h / 46));
+      for (let i = 0; i < cols; i++) for (let j = 0; j < rows; j++) {
+        if ((i * 7 + j * 13 + Math.floor(o.tone * 40)) % 3 === 0) continue;
+        const wx = tl.x + (tr.x - tl.x) * (0.18 + i * 0.3);
+        const wy = tl.y + (bl.y - tl.y) * (0.12 + j / rows * 0.8);
+        const s = Math.max(1, 5 * bl.f);
+        ctx.fillRect(wx, wy, s, s * 1.3);
+      }
+    }
+  }
+  for (const c of clouds) {
+    const p = project(c.x, c.y, c.z); if (!p || p.rz > 9000) continue;
+    const s = c.s * p.f * 2.2;
+    ctx.fillStyle = "rgba(255,252,246,.88)";
+    for (const [ox, oy, r] of [[0,0,1],[-0.8,0.16,0.72],[0.85,0.14,0.78],[0.2,-0.3,0.66]]) {
+      ctx.beginPath(); ctx.ellipse(p.x + ox * s, p.y + oy * s, s * r, s * r * 0.42, 0, 0, 7); ctx.fill();
+    }
+  }
+}
+
+function drawRunwayAndRings() {
+  const corners = [
+    project(RUNWAY.x - RUNWAY.wid / 2, 0, RUNWAY.z),
+    project(RUNWAY.x + RUNWAY.wid / 2, 0, RUNWAY.z),
+    project(RUNWAY.x + RUNWAY.wid / 2, 0, RUNWAY.z + RUNWAY.len),
+    project(RUNWAY.x - RUNWAY.wid / 2, 0, RUNWAY.z + RUNWAY.len)
+  ];
+  if (corners.every(Boolean)) {
+    poly(corners, "#333a42");
+    ctx.strokeStyle = "#f5f5f0"; ctx.lineWidth = 3; ctx.setLineDash([18, 22]);
+    const a = project(RUNWAY.x, 0, RUNWAY.z), b = project(RUNWAY.x, 0, RUNWAY.z + RUNWAY.len);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); ctx.setLineDash([]);
+    // Threshold bars and edge lights, lit for the homecoming.
+    for (let i = 0; i < 8; i++) {
+      const z = RUNWAY.z + i * (RUNWAY.len / 7);
+      for (const side of [-1, 1]) {
+        const p = project(RUNWAY.x + side * RUNWAY.wid / 2, 2, z);
+        if (p) { ctx.fillStyle = "#ffd76a"; ctx.beginPath();
+                 ctx.arc(p.x, p.y, Math.max(2, 7 * p.f), 0, 7); ctx.fill(); }
+      }
+    }
+  }
+  RINGS.forEach((ring, i) => {
+    const p = project(ring.x, ring.y, ring.z); if (!p) return;
+    const r = Math.max(6, ring.r * p.f);
+    const active = i === ringIdx, done = i < ringIdx;
+    ctx.lineWidth = Math.max(3, 13 * p.f);
+    ctx.strokeStyle = done ? "rgba(120,220,150,.55)" :
+                      active ? "#ffc93c" : "rgba(255,255,255,.65)";
+    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7); ctx.stroke();
+    if (active) {
+      ctx.lineWidth = 2; ctx.strokeStyle = "rgba(255,201,60,.55)";
+      ctx.beginPath(); ctx.arc(p.x, p.y, r * (1.14 + Math.sin(tGlobal * 5) * 0.05), 0, 7); ctx.stroke();
+      ctx.fillStyle = "#fff"; ctx.font = "bold 20px system-ui"; ctx.textAlign = "center";
+      ctx.fillText(Math.round(Math.hypot(plane.x - ring.x, plane.z - ring.z)) + " m", p.x, p.y - r - 12);
+    }
+  });
+}
+
+function drawPlane() {
+  // Chase view: fuselage, swept wings, tail, spinning prop,
+  // all rolled by the bank so turns read instantly.
+  const cx = W / 2, cy = 520 + Math.sin(tGlobal * 2.1) * 4;
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(plane.bank * 0.72);
+  ctx.fillStyle = "rgba(0,0,0,.18)";
+  ctx.beginPath(); ctx.ellipse(0, 128, 150, 20, 0, 0, 7); ctx.fill();
+  const wing = ctx.createLinearGradient(-260, 0, 260, 0);
+  wing.addColorStop(0, "#b3392e"); wing.addColorStop(0.5, "#e4573d"); wing.addColorStop(1, "#b3392e");
+  ctx.fillStyle = wing;
+  poly([{x:-268,y:34},{x:-58,y:-6},{x:58,y:-6},{x:268,y:34},{x:236,y:58},{x:-236,y:58}], wing);
+  ctx.fillStyle = "#f7f3e8";
+  ctx.beginPath(); ctx.ellipse(0, 6, 46, 88, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#d64533";
+  ctx.beginPath(); ctx.ellipse(0, -62, 30, 34, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#9fd4e8";
+  ctx.beginPath(); ctx.ellipse(0, 2, 27, 44, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(-8, -14, 8, 0, 7); ctx.fill();
+  ctx.fillStyle = "#c0392b";
+  poly([{x:-8,y:74},{x:-86,y:112},{x:-78,y:128},{x:0,y:104}], "#c0392b");
+  poly([{x:8,y:74},{x:86,y:112},{x:78,y:128},{x:0,y:104}], "#c0392b");
+  poly([{x:-7,y:66},{x:0,y:26},{x:7,y:66},{x:7,y:104},{x:-7,y:104}], "#a93226");
+  // Propeller blur disc at the nose.
+  ctx.fillStyle = "rgba(30,30,36,.28)";
+  ctx.beginPath(); ctx.ellipse(0, -92, 74, 13, 0, 0, 7); ctx.fill();
+  ctx.strokeStyle = "rgba(20,20,26,.75)"; ctx.lineWidth = 6;
+  const pa = tGlobal * 42;
+  ctx.beginPath();
+  ctx.moveTo(Math.cos(pa) * -72, -92 + Math.sin(pa) * 10);
+  ctx.lineTo(Math.cos(pa) * 72, -92 - Math.sin(pa) * 10); ctx.stroke();
+  ctx.restore();
+}
+
+function dial(x, y, r, label, value, min, max, unit) {
+  ctx.fillStyle = "rgba(10,22,36,.78)";
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+  ctx.strokeStyle = "#ffd76a"; ctx.lineWidth = 3; ctx.stroke();
+  const a = Math.PI * 0.75 + (value - min) / (max - min) * Math.PI * 1.5;
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(x, y);
+  ctx.lineTo(x + Math.cos(a) * r * 0.78, y + Math.sin(a) * r * 0.78); ctx.stroke();
+  ctx.fillStyle = "#fff"; ctx.textAlign = "center";
+  ctx.font = "bold 21px system-ui"; ctx.fillText(Math.round(value) + unit, x, y + r * 0.62);
+  ctx.font = "12px system-ui"; ctx.fillStyle = "#bcd6ea"; ctx.fillText(label, x, y - r * 0.42);
+}
+
+function drawHUD() {
+  const headingDeg = ((plane.heading * 180 / Math.PI) % 360 + 360) % 360;
+  dial(104, 612, 76, "ALTITUDE", plane.y * 3.281, 0, 3200, " ft");
+  dial(276, 612, 76, "AIRSPEED", plane.speed * 1.944, 0, 240, " kt");
+  dial(1176, 612, 76, "HEADING", headingDeg, 0, 360, "°");
+  // Compass strip across the top, heading in the middle.
+  ctx.fillStyle = "rgba(10,22,36,.72)"; ctx.fillRect(430, 16, 420, 40);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 19px system-ui"; ctx.textAlign = "center";
+  const dirs = ["N","NE","E","SE","S","SW","W","NW"];
+  for (let i = -3; i <= 3; i++) {
+    const idx = ((Math.round(headingDeg / 45) + i) % 8 + 8) % 8;
+    ctx.globalAlpha = i === 0 ? 1 : 0.45;
+    ctx.fillText(dirs[idx], 640 + i * 58, 43);
+  }
+  ctx.globalAlpha = 1; ctx.fillStyle = "#ffc93c";
+  ctx.beginPath(); ctx.moveTo(640, 58); ctx.lineTo(630, 70); ctx.lineTo(650, 70); ctx.fill();
+  // Score, rings, fuel and throttle on the right rail.
+  ctx.fillStyle = "rgba(10,22,36,.72)"; ctx.fillRect(1010, 16, 254, 118);
+  ctx.fillStyle = "#fff"; ctx.textAlign = "left"; ctx.font = "bold 22px system-ui";
+  ctx.fillText("Score " + score, 1030, 48);
+  ctx.font = "18px system-ui";
+  ctx.fillText("Rings " + Math.min(ringIdx, RINGS.length) + " / " + RINGS.length, 1030, 78);
+  ctx.fillText("Time " + elapsed.toFixed(0) + "s", 1030, 104);
+  ctx.fillStyle = "#22384f"; ctx.fillRect(1030, 114, 210, 10);
+  ctx.fillStyle = fuel > 25 ? "#7ed491" : "#e4573d"; ctx.fillRect(1030, 114, 210 * fuel / 100, 10);
+  ctx.fillStyle = "rgba(10,22,36,.72)"; ctx.fillRect(16, 16, 250, 74);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 19px system-ui";
+  ctx.fillText("SKYLINE RING RUN", 34, 46);
+  ctx.font = "15px system-ui"; ctx.fillStyle = "#bcd6ea";
+  ctx.fillText("Throttle " + Math.round(throttle * 100) + "%  ·  Shift / Ctrl", 34, 72);
+  if (msgT > 0 && message) {
+    ctx.font = "bold 30px system-ui"; ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(10,22,36,.65)"; ctx.fillRect(340, 96, 600, 52);
+    ctx.fillStyle = "#ffe9a8"; ctx.fillText(message, 640, 132);
+  }
+  // Direction arrow toward the next ring or the runway.
+  const goal = RINGS[ringIdx] || { x: RUNWAY.x, z: RUNWAY.z + 500 };
+  const want = Math.atan2(goal.x - plane.x, goal.z - plane.z);
+  let diff = want - plane.heading;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  ctx.save(); ctx.translate(640, 196); ctx.rotate(diff);
+  ctx.fillStyle = "#ffc93c";
+  poly([{x:0,y:-26},{x:15,y:16},{x:0,y:6},{x:-15,y:16}], "#ffc93c");
+  ctx.restore();
+}
+
+function drawOverlay() {
+  if (state === "fly") return;
+  ctx.fillStyle = "rgba(8,18,32,.62)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center"; ctx.fillStyle = "#fff";
+  ctx.font = "bold 76px system-ui";
+  const titles = { title: "SKYLINE RING RUN", won: "PERFECT LANDING!",
+                   landed: "DOWN SAFE", crashed: "THAT'S A PRANG" };
+  ctx.fillText(titles[state], 640, 238);
+  ctx.font = "26px system-ui"; ctx.fillStyle = "#ffe9a8";
+  const lines = {
+    title: ["Thread eight gold rings over the harbour city,", "then land on the lit runway."],
+    won: ["Every ring threaded and home on the strip.", "Score " + score + " · " + elapsed.toFixed(0) + " seconds"],
+    landed: ["You landed, but rings were left unflown.", "Score " + score],
+    crashed: ["The little prop plane is done for today.", "Score " + score]
+  }[state];
+  lines.forEach((l, i) => ctx.fillText(l, 640, 300 + i * 40));
+  ctx.font = "21px system-ui"; ctx.fillStyle = "#d7e9f7";
+  ctx.fillText("Arrows / WASD or mouse to steer · Shift / Ctrl throttle", 640, 470);
+  ctx.fillStyle = "#ffc93c"; ctx.font = "bold 28px system-ui";
+  ctx.fillText(state === "title" ? "Click or press Enter to take off" :
+               "Click or press Enter to fly again", 640, 536);
+}
+
+function frame(ts) {
+  const dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+  last = ts; tGlobal += dt;
+  if (state === "title") { plane.z += dt * 26; plane.y = 280 + Math.sin(tGlobal * 0.7) * 26; }
+  step(dt);
+  drawSky(); drawGround(); drawScenery(); drawRunwayAndRings();
+  drawPlane(); drawHUD(); drawOverlay();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
